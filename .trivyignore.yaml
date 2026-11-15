@@ -1,0 +1,18 @@
+# Accepted findings for the hardened image. Every entry needs a reason and an expiry
+# date; when it expires the build fails again and the entry must be re-reviewed.
+vulnerabilities:
+  # pip vendors setuptools' pkg_resources (pip/_vendor/bom.cdx.json lists setuptools 70.3.0,
+  # still true in pip 26.3). These advisories are in parts of setuptools pip does not
+  # vendor: PackageIndex, sdist MANIFEST.in handling, Windows legacy wheel install.
+  - id: CVE-2025-47273
+    purls: ["pkg:pypi/setuptools@70.3.0"]
+    statement: "pip-vendored pkg_resources only; PackageIndex not present"
+    expired_at: 2027-02-15
+  - id: CVE-2026-59890
+    purls: ["pkg:pypi/setuptools@70.3.0"]
+    statement: "pip-vendored pkg_resources only; sdist FileList not present"
+    expired_at: 2027-02-15
+  - id: GHSA-xmj3-9gf7-h52w
+    purls: ["pkg:pypi/setuptools@70.3.0"]
+    statement: "pip-vendored pkg_resources only; Windows legacy wheel install path"
+    expired_at: 2027-02-15

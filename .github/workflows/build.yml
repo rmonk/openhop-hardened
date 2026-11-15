@@ -1,0 +1,146 @@
+name: Build hardened image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly rebuild to pick up new Debian / Python / Go security fixes
+    # even when upstream has not released.
+    - cron: '23 6 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/openhop-repeater
+  TRIVY_IMAGE: docker.io/aquasec/trivy:0.76.2
+  PUBLISH: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm   # native arm64: compiled wheels without QEMU
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      upstream: ${{ steps.prep.outputs.upstream }}
+      date: ${{ steps.prep.outputs.date }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prepare hardened build context
+        id: prep
+        env:
+          GH_TOKEN: ${{ github.token }}   # for the GitHub API call that resolves the yq release
+        run: |
+          upstream="$(tr -d '[:space:]' < UPSTREAM_VERSION)"
+          ./scripts/prepare.sh "$upstream"
+          date="$(date -u +%Y%m%d)"
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "date=$date" >> "$GITHUB_OUTPUT"
+          {
+            echo "args<<EOF"
+            cat build/build-args
+            echo "HARDENED_VERSION=$upstream-hardened-$date"
+            echo "HARDENED_SOURCE=${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build (${{ matrix.arch }}, loaded locally for scanning)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: build/src
+          file: build/src/Dockerfile.hardened
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          push: false
+          pull: true
+          no-cache: true   # never reuse a stale `apt-get upgrade` / `go get` layer
+          build-args: ${{ steps.prep.outputs.args }}
+          tags: ${{ env.IMAGE }}:${{ steps.prep.outputs.upstream }}-hardened-${{ steps.prep.outputs.date }}-${{ matrix.arch }}
+
+      - name: Trivy full report
+        env:
+          REF: ${{ env.IMAGE }}:${{ steps.prep.outputs.upstream }}-hardened-${{ steps.prep.outputs.date }}-${{ matrix.arch }}
+        run: |
+          mkdir -p reports
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/reports:/reports" \
+            "$TRIVY_IMAGE" image --scanners vuln --format json --output /reports/trivy.json "$REF"
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            "$TRIVY_IMAGE" image --scanners vuln --format table "$REF" | tee reports/trivy.txt
+
+      - name: Trivy gate (fail on fixable CRITICAL/HIGH)
+        env:
+          REF: ${{ env.IMAGE }}:${{ steps.prep.outputs.upstream }}-hardened-${{ steps.prep.outputs.date }}-${{ matrix.arch }}
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD/.trivyignore.yaml:/.trivyignore.yaml:ro" \
+            "$TRIVY_IMAGE" image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed \
+            --ignorefile /.trivyignore.yaml --exit-code 1 "$REF"
+
+      - name: Smoke test
+        run: ./scripts/smoke-test.sh "$IMAGE:${{ steps.prep.outputs.upstream }}-hardened-${{ steps.prep.outputs.date }}-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: trivy-${{ steps.prep.outputs.upstream }}-${{ matrix.arch }}
+          path: reports/
+          if-no-files-found: ignore
+
+      - name: Log in to GHCR
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push per-arch tag
+        if: env.PUBLISH == 'true'
+        run: docker push "$IMAGE:${{ steps.prep.outputs.upstream }}-hardened-${{ steps.prep.outputs.date }}-${{ matrix.arch }}"
+
+  manifest:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    env:
+      HC_PING_URL: ${{ secrets.HC_PING_URL }}   # optional
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create multi-arch tags
+        env:
+          V: ${{ needs.build.outputs.upstream }}
+          D: ${{ needs.build.outputs.date }}
+        run: |
+          docker buildx imagetools create \
+            -t "$IMAGE:$V-hardened-$D" -t "$IMAGE:$V-hardened" -t "$IMAGE:latest-hardened" \
+            "$IMAGE:$V-hardened-$D-amd64" "$IMAGE:$V-hardened-$D-arm64"
+          docker buildx imagetools inspect "$IMAGE:latest-hardened"
+      - name: Ping Healthchecks.io
+        if: env.HC_PING_URL != ''
+        run: curl -fsS -m 10 --retry 3 "$HC_PING_URL" > /dev/null

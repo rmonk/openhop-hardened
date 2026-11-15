@@ -1,0 +1,5 @@
+# Go modules raised to latest (same major) before building yq.
+golang.org/x/net
+golang.org/x/text
+golang.org/x/sys
+golang.org/x/crypto
