@@ -116,4 +116,9 @@ LABEL org.opencontainers.image.source="https://github.com/openhop-dev/openhop_re
 
 EXPOSE 8000
 
+# Upstream's image has no health check. The image has no curl or wget, so Python asks the
+# stats web server for its front page.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/', timeout=4)"]
+
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/docker-entrypoint.sh"]

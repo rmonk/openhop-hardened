@@ -79,4 +79,11 @@ start
 id2="$(identity)"
 if grep -q 'Traceback' <<<"$($docker logs "$name" 2>&1)"; then echo "smoke: FAIL traceback after restart"; exit 1; fi
 echo "smoke: restart with same volumes OK (identity $( [ "$id1" = "$id2" ] && echo kept || echo CHANGED ))"
+# The image's HEALTHCHECK must exist and pass. (podman keeps it only in Docker-format images:
+# build with `--format docker`; CI pushes Docker v2 manifests for the same reason.)
+hc="$($docker image inspect --format '{{json .Config.Healthcheck}}' "$image" \
+  | jq -r '.Test // empty | if .[0] == "CMD-SHELL" then ["sh", "-c", .[1]] else .[1:] end | @sh')"
+[ -n "$hc" ] || { echo "smoke: FAIL the image has no health check"; exit 1; }
+eval "$docker exec \"$name\" $hc" >/dev/null || { echo "smoke: FAIL the image's health check fails"; exit 1; }
+echo "smoke: image health check passes"
 echo "smoke: PASS"

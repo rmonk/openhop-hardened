@@ -113,9 +113,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push per-arch tag
+      # `docker push` sends OCI manifests, and podman ignores HEALTHCHECK in OCI images. skopeo
+      # copies the tag as a Docker v2 schema 2 manifest, which keeps the health check for podman;
+      # the multi-arch tags made from these become a Docker manifest list.
+      - name: Push per-arch tag (Docker v2 manifest)
         if: env.PUBLISH == 'true'
-        run: docker push "$IMAGE:${{ steps.prep.outputs.upstream }}-hardened-${{ steps.prep.outputs.date }}-${{ matrix.arch }}"
+        run: |
+          ref="$IMAGE:${{ steps.prep.outputs.upstream }}-hardened-${{ steps.prep.outputs.date }}-${{ matrix.arch }}"
+          skopeo copy --format v2s2 "docker-daemon:$ref" "docker://$ref"
+          skopeo inspect --raw --config "docker://$ref" | jq -e '.config.Healthcheck.Test' >/dev/null
 
   manifest:
     needs: build
