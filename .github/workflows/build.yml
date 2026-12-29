@@ -45,11 +45,13 @@ jobs:
 
       - name: Prepare hardened build context
         id: prep
+        shell: bash   # adds pipefail, so `| tee` keeps the exit code
         env:
           GH_TOKEN: ${{ github.token }}   # for the GitHub API call that resolves the yq release
         run: |
           upstream="$(tr -d '[:space:]' < UPSTREAM_VERSION)"
-          ./scripts/prepare.sh "$upstream"
+          mkdir -p reports
+          ./scripts/prepare.sh "$upstream" 2>&1 | tee reports/prepare.log
           date="$(date -u +%Y%m%d)"
           echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
           echo "date=$date" >> "$GITHUB_OUTPUT"
@@ -64,6 +66,7 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build (${{ matrix.arch }}, loaded locally for scanning)
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: build/src
@@ -77,6 +80,7 @@ jobs:
           tags: ${{ env.IMAGE }}:${{ steps.prep.outputs.upstream }}-hardened-${{ steps.prep.outputs.date }}-${{ matrix.arch }}
 
       - name: Trivy full report
+        id: scan
         env:
           REF: ${{ env.IMAGE }}:${{ steps.prep.outputs.upstream }}-hardened-${{ steps.prep.outputs.date }}-${{ matrix.arch }}
         run: |
@@ -87,16 +91,21 @@ jobs:
             "$TRIVY_IMAGE" image --scanners vuln --format table "$REF" | tee reports/trivy.txt
 
       - name: Trivy gate (fail on fixable CRITICAL/HIGH)
+        id: gate
+        shell: bash
         env:
           REF: ${{ env.IMAGE }}:${{ steps.prep.outputs.upstream }}-hardened-${{ steps.prep.outputs.date }}-${{ matrix.arch }}
         run: |
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-            -v "$PWD/.trivyignore.yaml:/.trivyignore.yaml:ro" \
+            -v "$PWD/.trivyignore.yaml:/.trivyignore.yaml:ro" -v "$PWD/reports:/reports" \
             "$TRIVY_IMAGE" image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed \
-            --ignorefile /.trivyignore.yaml --exit-code 1 "$REF"
+            --ignorefile /.trivyignore.yaml --exit-code 1 \
+            --format json --output /reports/gate.json "$REF" 2>&1 | tee reports/gate.log
 
       - name: Smoke test
-        run: ./scripts/smoke-test.sh "$IMAGE:${{ steps.prep.outputs.upstream }}-hardened-${{ steps.prep.outputs.date }}-${{ matrix.arch }}"
+        id: smoke
+        shell: bash
+        run: ./scripts/smoke-test.sh "$IMAGE:${{ steps.prep.outputs.upstream }}-hardened-${{ steps.prep.outputs.date }}-${{ matrix.arch }}" 2>&1 | tee reports/smoke.log
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -122,6 +131,17 @@ jobs:
           ref="$IMAGE:${{ steps.prep.outputs.upstream }}-hardened-${{ steps.prep.outputs.date }}-${{ matrix.arch }}"
           skopeo copy --format v2s2 "docker-daemon:$ref" "docker://$ref"
           skopeo inspect --raw --config "docker://$ref" | jq -e '.config.Healthcheck.Test' >/dev/null
+
+      # Puts the reason (CVE and package, smoke test line, ...) on the run page.
+      - name: Explain the failure
+        if: failure()
+        env:
+          PREPARE: ${{ steps.prep.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          SCAN: ${{ steps.scan.outcome }}
+          GATE: ${{ steps.gate.outcome }}
+          SMOKE: ${{ steps.smoke.outcome }}
+        run: ./scripts/explain-failure.sh reports
 
   manifest:
     needs: build
@@ -150,3 +170,6 @@ jobs:
       - name: Ping Healthchecks.io
         if: env.HC_PING_URL != ''
         run: curl -fsS -m 10 --retry 3 "$HC_PING_URL" > /dev/null
+      - name: Explain the failure
+        if: failure()
+        run: echo "::error title=Multi-arch publish failed::Both per-arch images passed, but creating the multi-arch tags or the ping failed. See the failed step's log."
